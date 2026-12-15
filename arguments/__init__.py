@@ -138,7 +138,8 @@ class OptimizationParams(ParamGroup):
         self.material_prob_path = ""   # 必须默认空串，不能写 None：ParamGroup 用 type(默认值) 注册 CLI
         self.metallic_from_model = False
 
-        # 逐点发射率区间软约束（作用在 eps = 1 - rho 上，按 metalness 软加权）
+        # 逐点发射率区间软约束（作用在 eps = 1 - rho 上，按 metalness 线性插值容许区间上下界）
+        self.lambda_emission_sep = 0.03
         self.lambda_material_prior = 0.01
         self.eps_metal_min = 0.05
         self.eps_metal_max = 0.65

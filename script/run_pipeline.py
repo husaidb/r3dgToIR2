@@ -35,11 +35,26 @@ STAGE2_ZERO = (("--lambda_depth", "0"), ("--lambda_depth_smooth", "0"),
                ("--lambda_surface", "0"), ("--lambda_normal_render_depth", "0"),
                ("--lambda_normal_smooth", "0"), ("--lambda_point_entropy", "0"),
                ("--lambda_orientation", "0"), ("--lambda_depth_var", "0"),
-               ("--lambda_scaling", "0"), ("--lambda_light", "0"),
-               ("--lambda_base_color", "0"), ("--lambda_base_color_smooth", "0"),
-               ("--lambda_roughness_smooth", "0"), ("--lambda_light_smooth", "0"),
-               ("--lambda_visibility", "0"), ("--lambda_visibility_smooth", "0"),
-               ("--lambda_env_smooth", "0"))
+               ("--lambda_scaling", "0"),
+               ("--lambda_base_color", "0"),
+               ("--lambda_visibility", "0"), ("--lambda_visibility_smooth", "0"))
+STAGE2_SMOOTH = (("--lambda_base_color_smooth", "0.005"),
+                 ("--lambda_roughness_smooth", "0.02"),
+                 ("--lambda_light_smooth", "0.05"),
+                 ("--lambda_light", "0.01"),
+                 ("--lambda_env_smooth", "0.01"),
+                 ("--sample_num", "64"),
+                 ("--env_resolution", "32"),
+                 ("--env_lr", "0.1"),
+                 ("--roughness_lr", "0.01"))
+STAGE1_NORMAL_FREEZE = (("--densify_until_iter", "0"),
+                        ("--position_lr_init", "0"), ("--position_lr_final", "0"),
+                        ("--scaling_lr", "0"), ("--rotation_lr", "0"),
+                        ("--opacity_lr", "0"), ("--sh_lr", "0"),
+                        ("--normal_lr", "0.005"),
+                        ("--lambda_normal_render_depth", "0.1"),
+                        ("--lambda_normal_smooth", "0.03"),
+                        ("--lambda_orientation", "0.01"))
 
 
 class PipelineError(RuntimeError):
@@ -178,18 +193,29 @@ def build_prepare_cmd(data_dir, prep_dir, ckpt, masks_dir, out_dir, erode,
     return cmd
 
 
-def build_stage1_cmd(data_dir, out_dir) -> list:
-    cmd = [sys.executable, "train.py", "-s", str(data_dir), "-m", str(out_dir), "-t", "render"]
+def build_stage1_cmd(data_dir, out_dir, iterations=30000) -> list:
+    cmd = [sys.executable, "train.py", "-s", str(data_dir), "-m", str(out_dir), "-t", "render",
+           "--iterations", str(iterations), "--densify_until_iter", "15000",
+           "--densify_grad_normal_threshold", "999"]
     for flag, value in STAGE1_ZERO:
         cmd += [flag, value]
     return cmd
 
 
-def build_stage2_cmd(data_dir, out_dir, ckpt, prob_path, temperature) -> list:
+def build_stage1_normal_cmd(data_dir, out_dir, ckpt, iterations=38000) -> list:
+    cmd = [sys.executable, "train.py", "-s", str(data_dir), "-m", str(out_dir), "-t", "render",
+           "--checkpoint", str(ckpt), "--iterations", str(iterations)]
+    for flag, value in STAGE1_NORMAL_FREEZE:
+        cmd += [flag, value]
+    return cmd
+
+
+def build_stage2_cmd(data_dir, out_dir, ckpt, prob_path, temperature, iterations=58000) -> list:
     cmd = [sys.executable, "train.py", "-s", str(data_dir), "-m", str(out_dir), "-t", "neilf",
-           "--checkpoint", str(ckpt), "--material_prob_path", str(prob_path),
+           "--checkpoint", str(ckpt), "--iterations", str(iterations),
+           "--material_prob_path", str(prob_path),
            "--emissivity_mode", "lut", "--temperature", str(temperature)]
-    for flag, value in STAGE2_FREEZE + STAGE2_ZERO:
+    for flag, value in STAGE2_FREEZE + STAGE2_ZERO + STAGE2_SMOOTH:
         cmd += [flag, value]
     return cmd
 
@@ -210,7 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--erode", type=int, default=3)
     parser.add_argument("--force", action="store_true", help="忽略已有产物重跑")
     parser.add_argument("--skip_stage1", action="store_true")
+    parser.add_argument("--skip_stage1_normal", action="store_true",
+                        help="跳过阶段 1.5 冻结几何法线微调（30000->38000）")
     parser.add_argument("--skip_stage2", action="store_true")
+    parser.add_argument("--stage1_iterations", type=int, default=30000)
+    parser.add_argument("--normal_iterations", type=int, default=38000)
+    parser.add_argument("--stage2_iterations", type=int, default=58000)
     parser.add_argument("--strict_vlm", action="store_true",
                         help="VLM 置信度 <0.5 时报错而不是仅警告")
     parser.add_argument("--dry_run", action="store_true", help="只打印命令，不执行")
@@ -249,6 +280,10 @@ def copy_training_files(src: Path, data_dir: Path, dry_run: bool) -> None:
     shutil.copy2(src / "transforms_train.json", data_dir / "transforms_train.json")
     shutil.copy2(src / "points3d.ply", data_dir / "points3d.ply")
     shutil.copytree(src / "train", data_dir / "train", dirs_exist_ok=True)
+    if (src / "transforms_test.json").is_file():
+        shutil.copy2(src / "transforms_test.json", data_dir / "transforms_test.json")
+    if (src / "test").is_dir():
+        shutil.copytree(src / "test", data_dir / "test", dirs_exist_ok=True)
 
 
 def read_meta(path: Path) -> dict:
@@ -298,7 +333,10 @@ def _run(args) -> int:
     if not args.skip_stage2 and args.temperature is None:
         raise PipelineError("阶段二需要 --temperature（物体温度 °C）；只跑阶段一请加 --skip_stage2")
 
-    ckpt1 = paths.stage1_dir / "chkpnt30000.pth"
+    ckpt1 = paths.stage1_dir / f"chkpnt{args.stage1_iterations}.pth"
+    stage1_normal_dir = paths.work_dir / "stage1_normal"
+    ckpt1_normal = stage1_normal_dir / f"chkpnt{args.normal_iterations}.pth"
+    base_ckpt = ckpt1 if args.skip_stage1_normal else ckpt1_normal
     prob = paths.data_dir / "material_prior" / "metal_prob.npy"
 
     if (paths.data_dir / "transforms_train.json").is_file() and not args.force:
@@ -320,8 +358,20 @@ def _run(args) -> int:
     elif ckpt1.is_file() and not args.force:
         print(f"[SKIP] stage1 已完成: {ckpt1}")
     else:
-        run_step("stage1", build_stage1_cmd(paths.data_dir, paths.stage1_dir),
+        run_step("stage1", build_stage1_cmd(paths.data_dir, paths.stage1_dir,
+                                            args.stage1_iterations),
                  paths.log_dir, args.dry_run)
+
+    if args.skip_stage1_normal:
+        print("[SKIP] stage1_normal (--skip_stage1_normal)")
+    elif ckpt1_normal.is_file() and not args.force:
+        print(f"[SKIP] stage1_normal 已完成: {ckpt1_normal}")
+    else:
+        if not args.dry_run and not ckpt1.is_file():
+            raise PipelineError(f"缺少阶段一 checkpoint: {ckpt1}（先跑阶段一或去掉 --skip_stage1）")
+        run_step("stage1_normal", build_stage1_normal_cmd(
+            paths.data_dir, stage1_normal_dir, ckpt1, args.normal_iterations),
+            paths.log_dir, args.dry_run)
 
     masks_dir = resolve_masks_dir(paths.scene_dir, paths.work_dir)
     if masks_dir is not None and masks_complete(paths.data_dir, masks_dir) and not args.force:
@@ -341,19 +391,24 @@ def _run(args) -> int:
     metal_kwargs = decide_metalness(args, paths, args.dry_run)
     check_confidence(args, metal_kwargs, args.dry_run)
 
-    if not args.force and prepare_is_complete(prob, ckpt1):
+    if not args.force and prepare_is_complete(prob, base_ckpt):
         print(f"[SKIP] material_prior 已存在: {prob}")
     else:
         if not args.dry_run and prob.is_file():
-            print(f"[INFO] {prob} 早于阶段一 checkpoint，重新生成")
-        if not args.dry_run and not ckpt1.is_file():
-            raise PipelineError(f"缺少阶段一 checkpoint: {ckpt1}（先跑阶段一或去掉 --skip_stage1）")
+            print(f"[INFO] {prob} 早于阶段一/法线微调 checkpoint，重新生成")
+        if not args.dry_run and not base_ckpt.is_file():
+            raise PipelineError(f"缺少基础 checkpoint: {base_ckpt}")
         run_step("prepare", build_prepare_cmd(
-            paths.data_dir, paths.prep_dir, ckpt1, masks_dir,
+            paths.data_dir, paths.prep_dir, base_ckpt, masks_dir,
             paths.data_dir / "material_prior", args.erode, **metal_kwargs),
             paths.log_dir, args.dry_run)
 
-    ckpt2 = paths.stage2_dir / "chkpnt30000.pth"
+    stage2_iters = args.stage2_iterations
+    if args.skip_stage1_normal and stage2_iters <= args.stage1_iterations:
+        stage2_iters = args.stage1_iterations + 20000
+    elif not args.skip_stage1_normal and stage2_iters <= args.normal_iterations:
+        stage2_iters = args.normal_iterations + 20000
+    ckpt2 = paths.stage2_dir / f"chkpnt{stage2_iters}.pth"
     if args.skip_stage2:
         print("[SKIP] stage2 (--skip_stage2)")
     elif ckpt2.is_file() and not args.force:
@@ -362,12 +417,13 @@ def _run(args) -> int:
         if not args.dry_run:
             if (paths.data_dir / "sparse").exists():
                 raise PipelineError(f"{paths.data_dir / 'sparse'} 存在，拒绝训练")
-            if not ckpt1.is_file():
-                raise PipelineError(f"缺少阶段一 checkpoint: {ckpt1}")
+            if not base_ckpt.is_file():
+                raise PipelineError(f"缺少基础 checkpoint: {base_ckpt}")
             if not prob.is_file():
                 raise PipelineError(f"缺少 {prob}（先跑 prepare_object_metalness）")
-        run_step("stage2", build_stage2_cmd(paths.data_dir, paths.stage2_dir, ckpt1, prob,
-                                            args.temperature), paths.log_dir, args.dry_run)
+        run_step("stage2", build_stage2_cmd(paths.data_dir, paths.stage2_dir, base_ckpt, prob,
+                                            args.temperature, stage2_iters),
+                 paths.log_dir, args.dry_run)
 
     print(f"[INFO] 产物目录: {paths.work_dir}")
     stats = paths.data_dir / "material_prior" / "metal_prior_stats.json"

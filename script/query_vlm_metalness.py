@@ -26,8 +26,8 @@ import time
 import urllib.error
 import urllib.request
 
-# ============ 在这里直接填写（命令行参数 / 环境变量会覆盖这里）============
-API_KEY = "sk-98cf14e2048346769aba43a2f0347e75"                  # 百炼 API key；留空则读环境变量 DASHSCOPE_API_KEY
+# ============ 可选本地填写（推荐通过环境变量 DASHSCOPE_API_KEY 或 --api_key 传入）============
+API_KEY = ""                  # 百炼 API key；留空则自动读环境变量 DASHSCOPE_API_KEY
 MODEL = "qwen3-vl-flash"      # 备选：qwen3-vl-plus、qwen-vl-plus
 # ==========================================================================
 

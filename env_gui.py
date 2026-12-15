@@ -22,6 +22,36 @@ from utils.graphics_utils import focal2fov, rgb_to_srgb
 from scene.envmap import EnvLight
 
 
+class RotatedLightMap:
+    """给训练学到的 DirectLightMap 套一层，使 Env Yaw / Pitch / Intensity 对它同样生效。
+
+    DirectLightMap 自身没有 transform 属性，update_env_rotation() 的 hasattr 守卫会直接
+    return；而且它的 direct_light(dirs, transform=None) 虽然声明了 transform，函数体里
+    从来没有使用。因此 "original" 这一档原本三个滑块全是死的。
+
+    这里在采样方向上做刚性旋转（等价于转动整个光场）、在辐射亮度上做线性缩放，
+    对外接口与 EnvLight 保持一致，渲染器无需改动。
+    """
+
+    def __init__(self, inner, scale=1.0):
+        self.inner = inner
+        self.transform = None       # 由 GUI.update_env_rotation() 写入 yaw/pitch 矩阵
+        self.scale = float(scale)   # 由 GUI 的 Env Intensity 滑块写入
+
+    def direct_light(self, dirs, transform=None):
+        rot = transform if transform is not None else self.transform
+        if rot is not None:
+            shape = dirs.shape
+            dirs = (dirs.reshape(-1, 3) @ rot.T).reshape(shape)
+        light = self.inner.direct_light(dirs)
+        return light * self.scale if self.scale != 1.0 else light
+
+    @property
+    def get_env(self):
+        env = self.inner.get_env
+        return env * self.scale if self.scale != 1.0 else env
+
+
 def load_json_config(json_file):
     if not os.path.exists(json_file):
         return None
@@ -138,7 +168,16 @@ class GUI:
 
         self.env_intensity = 1.0
 
+        # 训练学到的环境光（DirectLightMap）包一层适配器，
+        # 使 Env Yaw / Env Pitch / Env Intensity 三个滑块对 "original" 也生效
+        self.base_env_light = self.render_kwargs["dict_params"].get("env_light", None)
+        self.original_env_light = None
+        if self.base_env_light is not None and not isinstance(self.base_env_light, (EnvLight, RotatedLightMap)):
+            self.original_env_light = RotatedLightMap(self.base_env_light, scale=self.env_intensity)
+            self.render_kwargs["dict_params"]["env_light"] = self.original_env_light
+
         self.need_update = True
+        self._vp_size = None  # 上一帧窗口客户区尺寸，用于检测拖动缩放
 
         self.full_pc = self.render_kwargs.get("pc", None)
         self.crop_enable = False
@@ -288,6 +327,28 @@ class GUI:
         self.step()
         dpg.render_dearpygui_frame()
 
+    def callback_resize_viewport(self, sender, app_data, user_data=None):
+        """窗口被拖动缩放时，按原宽高比缩放图像显示，避免拉伸变形。
+
+        纹理尺寸在启动时就固定了（dearpygui 1.9 不支持运行时改 raw_texture 尺寸），
+        所以这里只改图像的显示尺寸：取窗口与纹理两者的较小缩放比，多出的空间留黑边。
+        """
+        try:
+            vw, vh = int(app_data[0]), int(app_data[1])
+        except Exception:
+            return
+        if vw < 32 or vh < 32:
+            return
+        if self._vp_size == (vw, vh):
+            return
+        self._vp_size = (vw, vh)
+        s = min(vw / float(self.W), vh / float(self.H))
+        try:
+            dpg.configure_item("_image", width=max(1, int(self.W * s)),
+                               height=max(1, int(self.H * s)))
+        except Exception:
+            pass
+
     def step(self):
         if self.need_update:
             self.apply_crop()
@@ -326,7 +387,7 @@ class GUI:
         with dpg.window(tag="_primary_window", width=self.W, height=self.H):
 
             # add the texture
-            dpg.add_image("_texture")
+            dpg.add_image("_texture", tag="_image")
 
         dpg.set_primary_window("_primary_window", True)
 
@@ -352,7 +413,8 @@ class GUI:
                 # envmap combo
                 def callback_change_envmap(sender, app_data):
                     if app_data == "original":
-                        self.render_kwargs["dict_params"]["env_light"] = pbr_kwargs.get("env_light", None)
+                        # 原先这里引用 main() 的局部变量 pbr_kwargs，切回 original 会 NameError
+                        self.render_kwargs["dict_params"]["env_light"] = self.original_env_light
                     else:
                         self.render_kwargs["dict_params"]["env_light"] = EnvLight(path=app_data, scale=self.env_intensity)
                     # 切换环境图时重置旋转
@@ -391,6 +453,10 @@ class GUI:
                     if isinstance(env, EnvLight) and getattr(env, "envmap_path", None) is not None:
                         env.scale = self.env_intensity
                         env.envmap = env.load(env.envmap_path, scale=self.env_intensity, device=env.device)
+                    # original 档：线性缩放训练学到的光图（即使当前选的是 exr 也同步，
+                    # 以便切回 original 时沿用同一光强）
+                    if self.original_env_light is not None:
+                        self.original_env_light.scale = self.env_intensity
                     self.update_env_rotation()
                     self.need_update = True
 
@@ -548,7 +614,8 @@ class GUI:
             dpg.add_mouse_wheel_handler(callback=callback_camera_wheel_scale)
             dpg.add_mouse_drag_handler(button=dpg.mvMouseButton_Right, callback=callback_camera_drag_pan)
 
-        dpg.create_viewport(title='3D Gaussian Rendering Viewer', width=self.W, height=self.H, resizable=False)
+        dpg.create_viewport(title='3D Gaussian Rendering Viewer', width=self.W, height=self.H, resizable=True)
+        dpg.set_viewport_resize_callback(self.callback_resize_viewport)
 
         ### global theme
         with dpg.theme() as theme_no_padding:
@@ -578,11 +645,17 @@ if __name__ == '__main__':
     parser.add_argument("-c", "--checkpoint", type=str, default=None,
                         help="resume from checkpoint")
     parser.add_argument("--scale", type=int, default=1)
+    parser.add_argument("--window_scale", type=float, default=1.0,
+                        help="窗口与渲染分辨率的放大倍数：2 = 按原图 2 倍渲染，窗口同步变大（不是拖边框缩放）")
     parser.add_argument('--hdr2ldr', action="store_true")
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--emissivity", type=float, default=None)
-    parser.add_argument("--emissivity_mode", choices=["external", "auto"], default="external")
-    parser.add_argument("--thermal_scale", type=float, default=1e-8)
+    parser.add_argument("--emissivity_mode", choices=["external", "auto", "analytic", "lut"], default="lut")
+    parser.add_argument("--thermal_scale", type=float, default=1e-11)
+    parser.add_argument("--material_prob_path", type=str, default="",
+                        help="逐高斯金属度 metal_prob.npy（与训练一致）")
+    parser.add_argument("--metallic", type=float, default=0.0,
+                        help="全局标量金属度（未提供 --material_prob_path 时生效）")
 
     args = parser.parse_args()
     print("Rendering " + args.model_path)
@@ -641,13 +714,13 @@ if __name__ == '__main__':
         with open(os.path.join(args.model_path, "cameras.json"), 'r') as file:
             cam = JSON_to_camera(json.load(file)[0])
         c2w = cam.c2w.detach().cpu().numpy()
-        H, W = int(cam.image_height / args.scale), int(cam.image_width / args.scale)
+        H, W = int(cam.image_height / args.scale * args.window_scale), int(cam.image_width / args.scale * args.window_scale)
         fovy = cam.FoVy
 
         if fovy is None:
             fovy = focal2fov(cam.fy, cam.image_height)
     else:
-        H, W = 800, 800
+        H, W = int(800 * args.window_scale), int(800 * args.window_scale)
         fovy = 50 * np.pi / 180
         c2w = np.array([
             [0.0, 0.0, -1.0, 2.0],
@@ -667,6 +740,14 @@ if __name__ == '__main__':
         dict_params["emissivity"] = args.emissivity
     dict_params["emissivity_mode"] = args.emissivity_mode
     dict_params["thermal_scale"] = args.thermal_scale
+    if args.material_prob_path:
+        metal_prob_np = np.load(args.material_prob_path)
+        if len(metal_prob_np) != gaussians.get_xyz.shape[0]:
+            raise ValueError(
+                f"metal_prob 长度 ({len(metal_prob_np)}) != 高斯点数 ({gaussians.get_xyz.shape[0]})"
+            )
+        dict_params["metal_prob"] = torch.from_numpy(metal_prob_np).float().cuda()
+    dict_params["metallic"] = args.metallic
 
     render_kwargs = {
         "pc": gaussians,

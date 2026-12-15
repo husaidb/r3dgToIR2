@@ -136,7 +136,7 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
         extra_results = {k: torch.cat([_extra_results[k] for _extra_results in extra_results], dim=0) for k in extra_results[0]}
         torch.cuda.empty_cache()
 
-    # 材质先验：逐点 eps 的区间软约束，金属/介电分支按 metalness 软加权（背景 metalness=0，走介电区间）
+    # 材质先验：逐点 eps 的区间软约束，按 metalness 线性插值容许区间上下界（背景 metalness=0，走介电区间；任意 m 均保留零梯度容许带）
     material_prior = None
     if is_training and ("emissivity" in extra_results):
         eps_pt = extra_results["emissivity"].mean(dim=-1, keepdim=True)  # [N,1]
@@ -144,12 +144,13 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
         def _interval_hinge(e, lo, hi):
             return F.relu(lo - e).pow(2) + F.relu(e - hi).pow(2)
 
-        material_prior = (
-            metallic * _interval_hinge(eps_pt, dict_params.get("eps_metal_min", 0.05),
-                                       dict_params.get("eps_metal_max", 0.65))
-            + (1 - metallic) * _interval_hinge(eps_pt, dict_params.get("eps_diel_min", 0.65),
-                                               dict_params.get("eps_diel_max", 0.98))
-        ).mean()
+        eps_m_lo = dict_params.get("eps_metal_min", 0.05)
+        eps_m_hi = dict_params.get("eps_metal_max", 0.65)
+        eps_d_lo = dict_params.get("eps_diel_min", 0.65)
+        eps_d_hi = dict_params.get("eps_diel_max", 0.98)
+        eps_lo = metallic * eps_m_lo + (1.0 - metallic) * eps_d_lo
+        eps_hi = metallic * eps_m_hi + (1.0 - metallic) * eps_d_hi
+        material_prior = _interval_hinge(eps_pt, eps_lo, eps_hi).mean()
 
     xyz_homo = torch.cat([means3D, torch.ones_like(means3D[:, :1])], dim=-1)
     depths = (xyz_homo @ viewpoint_camera.world_view_transform)[:, 2:3]
