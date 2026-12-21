@@ -89,6 +89,43 @@ def load_gt_override(gt_path, height, width, device):
     return torch.from_numpy(arr).permute(2, 0, 1).to(device)
 
 
+def load_gt_exr_linear(exr_path, height, width, device):
+    """读取 32-bit 线性 OPEN_EXR 真值，返回 (rgb_linear [3,H,W], alpha_mask [1,H,W] or None)。"""
+    arr = None
+    try:
+        import pyexr
+        arr = pyexr.read(exr_path)
+    except Exception:
+        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+        import cv2
+        raw = cv2.imread(exr_path, cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            raise RuntimeError(f"无法读取 EXR 文件: {exr_path}")
+        if raw.ndim == 2:
+            arr = np.stack([raw, raw, raw], axis=-1)
+        elif raw.shape[2] == 4:
+            arr = raw[:, :, [2, 1, 0, 3]]  # BGRA -> RGBA
+        else:
+            arr = raw[:, :, [2, 1, 0]]     # BGR -> RGB
+    arr = np.asarray(arr, dtype=np.float32)
+    alpha = None
+    if arr.ndim == 3 and arr.shape[2] >= 4:
+        alpha = torch.from_numpy(arr[:, :, 3]).unsqueeze(0).unsqueeze(0)
+        if alpha.shape[-2:] != (height, width):
+            alpha = F.interpolate(alpha, size=(height, width), mode="nearest")
+        alpha = (alpha.squeeze(0) > 0.99).float().to(device)  # [1, H, W] 内部前景掩码
+    rgb = torch.from_numpy(arr[:, :, :3]).permute(2, 0, 1).unsqueeze(0)
+    if rgb.shape[-2:] != (height, width):
+        rgb = F.interpolate(rgb, size=(height, width), mode="bilinear", align_corners=False)
+    return rgb.squeeze(0).to(device), alpha
+
+
+def make_z_rotation_matrix(yaw_deg):
+    rad = math.radians(float(yaw_deg))
+    c, s = math.cos(rad), math.sin(rad)
+    return torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+
+
 def compute_masked_psnr(pred, gt, mask):
     """在前景 mask 区域（mask > 0.5）内计算精确 PSNR。"""
     m = (mask > 0.5).expand_as(pred)
@@ -155,6 +192,7 @@ def evaluate_split(
     out_root,
     masks_dir=None,
     gt_dir=None,
+    gt_exr_dir=None,
     save_images=True,
     error_gain=5.0,
 ):
@@ -176,6 +214,8 @@ def evaluate_split(
     per_view = []
     full_psnr, full_ssim, full_lpips = [], [], []
     fg_psnr, fg_ssim = [], []
+    fg_lin_mae, fg_pred_lin_mean, fg_gt_lin_mean = [], [], []
+    fg_num_contrib_list, fg_eps_list = [], []
 
     for idx, view in enumerate(tqdm(views, desc=f"Eval [{split_name}]")):
         with torch.no_grad():
@@ -196,6 +236,7 @@ def evaluate_split(
             full_lpips.append(l_val)
 
             fg_p, fg_s = None, None
+            fg_mask = None
             mask_path = find_matching_file(masks_dir, view.image_name) if masks_dir else None
             if mask_path is not None:
                 fg_mask = load_mask_tensor(mask_path, pred.shape[1], pred.shape[2], pred.device)
@@ -203,6 +244,45 @@ def evaluate_split(
                 fg_s = compute_masked_ssim(pred, gt, fg_mask)
                 fg_psnr.append(fg_p)
                 fg_ssim.append(fg_s)
+
+            # 线性域定量指标（读取 Blender Linear EXR 真值与 neilf.py 未截断 pbr_linear）
+            lin_mae, pred_lin_m, gt_lin_m = None, None, None
+            eval_mask = fg_mask
+            if gt_exr_dir:
+                exr_cand = os.path.join(gt_exr_dir, view.image_name + ".exr")
+                if os.path.isfile(exr_cand) and ("pbr_linear" in results):
+                    gt_lin, exr_alpha = load_gt_exr_linear(exr_cand, pred.shape[1], pred.shape[2], pred.device)
+                    if exr_alpha is not None:
+                        eval_mask = exr_alpha
+                    pred_lin = results["pbr_linear"]
+                    if eval_mask is not None and (eval_mask > 0.5).any():
+                        m3 = (eval_mask > 0.5).expand_as(pred_lin)
+                        lin_mae = float((pred_lin[m3] - gt_lin[m3]).abs().mean().item())
+                        pred_lin_m = float(pred_lin[m3].mean().item())
+                        gt_lin_m = float(gt_lin[m3].mean().item())
+                    else:
+                        lin_mae = float((pred_lin - gt_lin).abs().mean().item())
+                        pred_lin_m = float(pred_lin.mean().item())
+                        gt_lin_m = float(gt_lin.mean().item())
+                    fg_lin_mae.append(lin_mae)
+                    fg_pred_lin_mean.append(pred_lin_m)
+                    fg_gt_lin_mean.append(gt_lin_m)
+
+            # 记录前景平均单像素贡献高斯数与屏幕空间发射率均值
+            nc_val, eps_val = None, None
+            if eval_mask is None and "opacity" in results:
+                eval_mask = (results["opacity"] > 0.5).float()
+            if eval_mask is not None and (eval_mask > 0.5).any():
+                m1 = eval_mask > 0.5
+                if "num_contrib" in results:
+                    nc_tensor = results["num_contrib"].float()
+                    if nc_tensor.ndim == 2:
+                        nc_tensor = nc_tensor.unsqueeze(0)
+                    nc_val = float(nc_tensor[m1].mean().item())
+                    fg_num_contrib_list.append(nc_val)
+                if "emissivity_map" in results:
+                    eps_val = float(results["emissivity_map"][m1].mean().item())
+                    fg_eps_list.append(eps_val)
 
             per_view.append({
                 "index": idx,
@@ -212,6 +292,11 @@ def evaluate_split(
                 "lpips": l_val,
                 "fg_psnr": fg_p,
                 "fg_ssim": fg_s,
+                "fg_linear_mae": lin_mae,
+                "fg_pred_linear_mean": pred_lin_m,
+                "fg_gt_linear_mean": gt_lin_m,
+                "fg_num_contrib": nc_val,
+                "fg_emissivity": eps_val,
             })
 
             if save_images:
@@ -237,6 +322,11 @@ def evaluate_split(
         "full_lpips": summarize(full_lpips),
         "fg_psnr": summarize(fg_psnr),
         "fg_ssim": summarize(fg_ssim),
+        "fg_linear_mae": summarize(fg_lin_mae),
+        "fg_pred_linear_mean": summarize(fg_pred_lin_mean),
+        "fg_gt_linear_mean": summarize(fg_gt_lin_mean),
+        "fg_num_contrib": summarize(fg_num_contrib_list),
+        "fg_emissivity": summarize(fg_eps_list),
         "per_view": per_view,
     }
 
@@ -279,8 +369,11 @@ def build_parser():
     parser.add_argument("--out_dir", type=str, default="", help="输出目录，默认 <model_path>/eval_mwir")
     parser.add_argument("--masks_dir", type=str, default="", help="可选：前景物体 mask 目录（用于前景区域 PSNR/SSIM）")
     parser.add_argument("--gt_dir", type=str, default="", help="可选：覆盖 GT 图像目录（如 Blender 换光照 Relighting GT）")
+    parser.add_argument("--gt_exr_dir", type=str, default="", help="可选：32-bit 线性 OPEN_EXR 真值目录（用于线性域亮度 MAE 评测）")
     parser.add_argument("--envmap_path", type=str, default="", help="可选：替换新环境贴图（.hdr/.exr/.png）做重光照评测")
-    parser.add_argument("--env_intensity", type=float, default=1.0, help="替换环境贴图时的光强缩放倍率")
+    parser.add_argument("--env_intensity", type=float, default=1.0, help="环境光强缩放倍率（同时支持训练 DirectLightMap 与外部 envmap）")
+    parser.add_argument("--env_yaw_deg", type=float, default=0.0, help="绕世界 Z 轴旋转训练 DirectLightMap 的方位角（度，如 90.0）")
+    parser.add_argument("--disable_local_light", action="store_true", help="评测时关闭局部间接光 incidents（仿真亮度/旋转验证推荐开启）")
     parser.add_argument("--no_save_images", action="store_true", help="只算指标不保存图片")
     parser.add_argument("--error_gain", type=float, default=5.0, help="误差热图放大倍数")
     parser.add_argument("--quiet", action="store_true")
@@ -325,6 +418,7 @@ def main():
         pbr_kwargs["thermal_scale"] = args.thermal_scale
         pbr_kwargs["metallic"] = args.metallic
         pbr_kwargs["metallic_from_model"] = args.metallic_from_model
+        pbr_kwargs["disable_local_light"] = args.disable_local_light
 
         if args.envmap_path:
             from scene.envmap import EnvLight
@@ -342,6 +436,12 @@ def main():
                 print(f"[INFO] Loaded env_light checkpoint: {env_ckpt}")
             else:
                 print(f"[WARN] env_light checkpoint not found at {env_ckpt}; using default init.")
+            direct_env_light.scale = float(args.env_intensity)
+            if abs(args.env_yaw_deg) > 1e-6:
+                direct_env_light.transform = make_z_rotation_matrix(args.env_yaw_deg).cuda()
+                print(f"[INFO] Applied DirectLightMap yaw rotation: {args.env_yaw_deg}°")
+            if abs(args.env_intensity - 1.0) > 1e-6:
+                print(f"[INFO] Applied DirectLightMap intensity scale: {args.env_intensity}x")
             pbr_kwargs["env_light"] = direct_env_light
 
         if args.temperature is not None:
@@ -368,6 +468,7 @@ def main():
             render_fn, pbr_kwargs, out_root,
             masks_dir=args.masks_dir or None,
             gt_dir=args.gt_dir or None,
+            gt_exr_dir=args.gt_exr_dir or None,
             save_images=not args.no_save_images,
             error_gain=args.error_gain,
         )
@@ -377,6 +478,7 @@ def main():
             render_fn, pbr_kwargs, out_root,
             masks_dir=args.masks_dir or None,
             gt_dir=args.gt_dir or None,
+            gt_exr_dir=args.gt_exr_dir or None,
             save_images=not args.no_save_images,
             error_gain=args.error_gain,
         )

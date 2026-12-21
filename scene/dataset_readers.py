@@ -237,7 +237,20 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             if image.shape[-1] == 4:
                 if apply_fg_mask:
                     image_mask = image[:, :, 3]
-                    image = image[:, :, :3] * image[:, :, 3:4] + bg * (1 - image[:, :, 3:4])
+                    # 线性辐射域做前景-背景 alpha 合成，再转回 sRGB（避免非线性 sRGB 混合引入边缘亮度误差）
+                    rgb_srgb = np.clip(image[:, :, :3], 0.0, 1.0)
+                    rgb_lin = np.where(
+                        rgb_srgb <= 0.04045,
+                        rgb_srgb / 12.92,
+                        np.power((rgb_srgb + 0.055) / 1.055, 2.4),
+                    )
+                    alpha = image[:, :, 3:4]
+                    blended_lin = np.clip(rgb_lin * alpha + bg * (1.0 - alpha), 0.0, 1.0)
+                    image = np.where(
+                        blended_lin <= 0.0031308,
+                        blended_lin * 12.92,
+                        1.055 * np.power(blended_lin, 1.0 / 2.4) - 0.055,
+                    ).astype(np.float32)
                 else:
                     image = image[:, :, :3]
 
@@ -254,7 +267,7 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
                 depth = depth * image_mask
                 normal = normal * image_mask[..., np.newaxis]
 
-            fovy = focal2fov(fov2focal(fovx, image.shape[0]), image.shape[1])
+            fovy = focal2fov(fov2focal(fovx, image.shape[1]), image.shape[0])
             cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=fovy, FovX=fovx, image=image, image_mask=image_mask,
                                         image_path=image_path, depth=depth, normal=normal, image_name=image_name,
                                         width=image.shape[1], height=image.shape[0]))
@@ -461,7 +474,7 @@ def readCamerasFromTransforms2(path, transformsfile, white_background,
             bg = np.array([1, 1, 1]) if white_background else np.array([0, 0, 0])
             image = image * mask[..., None] + bg * (1 - mask[..., None])
 
-            fovy = focal2fov(fov2focal(fovx, image.shape[0]), image.shape[1])
+            fovy = focal2fov(fov2focal(fovx, image.shape[1]), image.shape[0])
             cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=fovy, FovX=fovx, image=image, image_mask=mask,
                                         image_path=image_path, depth=None, normal=None, image_name=image_name,
                                         width=image.shape[1], height=image.shape[0]))
@@ -546,7 +559,7 @@ def readCamerasFromTransforms3(path, transformsfile, white_background, extension
             bg = np.array([1, 1, 1]) if white_background else np.array([0, 0, 0])
             image = image[..., :3] * mask[..., None] + bg * (1 - mask[..., None])
 
-            fovy = focal2fov(fov2focal(fovx, image.shape[0]), image.shape[1])
+            fovy = focal2fov(fov2focal(fovx, image.shape[1]), image.shape[0])
             cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=fovy, FovX=fovx, image=image, image_mask=mask,
                                         image_path=image_path, image_name=image_name,
                                         width=image.shape[1], height=image.shape[0]))

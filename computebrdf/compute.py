@@ -115,7 +115,7 @@ def sample_brdf_to_txt(
             line = (
                 f"{theta_i_i:.5f}, {phi_i_i:.5f}, "
                 f"{theta_o_i:.5f}, {phi_o_i:.5f}, "
-                f"{brdf_i[0]:.3f}, {brdf_i[1]:.3f}, {brdf_i[2]:.3f}\n"
+                f"{brdf_i[0]:.6f}, {brdf_i[1]:.6f}, {brdf_i[2]:.6f}\n"
             )
             f.write(line)
 

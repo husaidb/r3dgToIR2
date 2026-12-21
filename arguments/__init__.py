@@ -90,6 +90,7 @@ class OptimizationParams(ParamGroup):
 
         self.base_color_lr = 0.01
         self.roughness_lr = 0.01
+        self.metalness_lr = 0.01
         self.light_lr = 0.001
         self.light_rest_lr = 0.0001
         self.light_init = 3.0
@@ -137,6 +138,7 @@ class OptimizationParams(ParamGroup):
         self.metallic = 0.0
         self.material_prob_path = ""   # 必须默认空串，不能写 None：ParamGroup 用 type(默认值) 注册 CLI
         self.metallic_from_model = False
+        self.disable_local_light = False
 
         # 逐点发射率区间软约束（作用在 eps = 1 - rho 上，按 metalness 线性插值容许区间上下界）
         self.lambda_emission_sep = 0.03

@@ -14,6 +14,8 @@ class DirectLightMap:
         env = (light_init * torch.rand((1, self.H, self.W, 3))).float().cuda().requires_grad_(True)
         self.env = nn.Parameter(env)
         self.to_opengl = torch.tensor([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=torch.float32, device="cuda")
+        self.scale = 1.0
+        self.transform = None
         
     def training_setup(self, training_args: OptimizationParams):
         l = [
@@ -71,15 +73,27 @@ class DirectLightMap:
         shape = dirs.shape
         dirs = dirs.reshape(-1, 3)
 
+        rot = transform if transform is not None else getattr(self, "transform", None)
+        if rot is not None:
+            rot_t = rot.to(device=dirs.device, dtype=dirs.dtype)
+            # 若环境光绕 Z 轴正向旋转 R_z(+yaw)，则查询原贴图等价于对查询方向做逆旋转 R_z(-yaw) = R_z(+yaw)^T
+            # 行向量形式：(R^T @ d)^T = d^T @ R = dirs @ rot_t
+            dirs = dirs @ rot_t[:3, :3]
+
         envir_map = self.get_env.permute(0, 3, 1, 2) # [1, 3, H, W]
-        phi = torch.arccos(dirs[:, 2]).reshape(-1) - 1e-6
+        z_clamped = torch.clamp(dirs[:, 2], -1.0 + 1e-6, 1.0 - 1e-6)
+        phi = torch.arccos(z_clamped).reshape(-1)
         theta = torch.atan2(dirs[:, 1], dirs[:, 0]).reshape(-1)
         # normalize to [-1, 1]
         query_y = (phi / np.pi) * 2 - 1
         query_x = - theta / np.pi
         grid = torch.stack((query_x, query_y)).permute(1, 0).unsqueeze(0).unsqueeze(0)
-        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True).squeeze().permute(1, 0).reshape(-1, 3)
-    
+        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True).squeeze(0).squeeze(1).permute(1, 0).reshape(-1, 3)
+
+        scale = getattr(self, "scale", 1.0)
+        if scale != 1.0:
+            light_rgbs = light_rgbs * scale
+
         return light_rgbs.reshape(*shape)
 
     def upsample(self):

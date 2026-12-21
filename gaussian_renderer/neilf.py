@@ -24,6 +24,7 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
     #可进行修改，只是一个近似值，https://www.spectralcalc.com/blackbody_calculator/blackbody.php可算辐射值
     #然后除以T^4得到thermal_scale
     thermal_scale = dict_params.get("thermal_scale", 1e-11)
+    disable_local_light = dict_params.get("disable_local_light", False)
     
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
@@ -115,7 +116,8 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
             base_color, roughness, normal.detach(), viewdirs, incidents,
             direct_light_env_light, visibility_precompute=pc._visibility_tracing, 
             object_temperature=object_temperature, emissivity=emissivity, thermal_scale=thermal_scale, emissivity_mode=emissivity_mode,
-            incident_dirs_precompute=pc._incident_dirs, incident_areas_precompute=pc._incident_areas, metallic=metallic)
+            incident_dirs_precompute=pc._incident_dirs, incident_areas_precompute=pc._incident_areas, metallic=metallic,
+            disable_local_light=disable_local_light)
     else:
         chunk_size = 100000
         brdf_color = []
@@ -129,7 +131,8 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                 visibility_precompute=pc._visibility_tracing[i:i + chunk_size], 
                 incident_dirs_precompute=pc._incident_dirs[i:i + chunk_size], 
                 incident_areas_precompute=pc._incident_areas[i:i + chunk_size],
-                metallic=metallic[i:i + chunk_size])
+                metallic=metallic[i:i + chunk_size],
+                disable_local_light=disable_local_light)
             brdf_color.append(_brdf_color)
             extra_results.append(_extra_results)
         brdf_color = torch.cat(brdf_color, dim=0)
@@ -163,6 +166,11 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                               extra_results["emission"],  # 中文注释：新增热辐射特征（3通道）
                               extra_results["incident_visibility"].mean(-2)], dim=-1)
     else:
+        eps_feat = (
+            extra_results["emissivity"].mean(dim=-1, keepdim=True)
+            if "emissivity" in extra_results
+            else torch.zeros_like(roughness)
+        )
         features = torch.cat([depths, depths2, brdf_color, normal, base_color, roughness,
                               extra_results["diffuse_light"],
                               extra_results["emission"],  # 中文注释：新增热辐射特征（3通道）
@@ -170,7 +178,8 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                               extra_results["incident_lights"].mean(-2),
                               extra_results["local_incident_lights"].mean(-2),
                               extra_results["global_incident_lights"].mean(-2),
-                              extra_results["incident_visibility"].mean(-2)], dim=-1)
+                              extra_results["incident_visibility"].mean(-2),
+                              eps_feat], dim=-1)
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen).
     (num_rendered, num_contrib, rendered_image, rendered_opacity, rendered_depth,
@@ -201,8 +210,8 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                              })
     else:
         rendered_depth, rendered_depth2, rendered_pbr, rendered_normal, rendered_base_color, rendered_roughness, \
-            rendered_diffuse, rendered_emission, rendered_specular, rendered_light, rendered_local_light, rendered_global_light, rendered_visibility \
-            = rendered_feature.split([1, 1, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 1], dim=0)
+            rendered_diffuse, rendered_emission, rendered_specular, rendered_light, rendered_local_light, rendered_global_light, rendered_visibility, rendered_emissivity \
+            = rendered_feature.split([1, 1, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 1, 1], dim=0)
         feature_dict.update({
                              "base_color": rgb_to_srgb(rendered_base_color),
                              "roughness": rendered_roughness,
@@ -213,6 +222,7 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                              "local_lights": rgb_to_srgb(rendered_local_light),
                              "global_lights": rgb_to_srgb(rendered_global_light),
                              "visibility": rendered_visibility,
+                             "emissivity_map": rendered_emissivity,
                              })
     rendered_var = rendered_depth2 - rendered_depth.square()
 
@@ -227,7 +237,9 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
                "depth": rendered_depth,
                "depth_var": rendered_var,
                "pbr": rgb_to_srgb(rendered_pbr),
+               "pbr_linear": rendered_pbr,
                "emission": rgb_to_srgb(rendered_emission),  # 中文注释：提供仅自发辐射的渲染结果
+               "emission_linear": rendered_emission,
                "normal": rendered_normal,
                "pseudo_normal": rendered_pseudo_normal,
                "surface_xyz": rendered_surface_xyz,
@@ -450,14 +462,17 @@ def rendering_equation(base_color, roughness, normals, viewdirs,
                               incidents, direct_light_env_light=None,
                               visibility_precompute=None, incident_dirs_precompute=None, incident_areas_precompute=None,
                               object_temperature=None, emissivity=None, thermal_scale=1e-8, emissivity_mode="external",
-                              metallic=None):
+                              metallic=None, disable_local_light=False):
     incident_dirs, incident_areas = incident_dirs_precompute, incident_areas_precompute
 
     deg = int(np.sqrt(incidents.shape[1]) - 1)
     #全局光
     global_incident_lights = direct_light_env_light.direct_light(incident_dirs)
     #周围反射光，可设为0 
-    local_incident_lights = eval_sh(deg, incidents.transpose(1, 2).view(-1, 1, 3, (deg + 1) ** 2), incident_dirs).clamp_min(0)
+    if disable_local_light:
+        local_incident_lights = torch.zeros_like(global_incident_lights)
+    else:
+        local_incident_lights = eval_sh(deg, incidents.transpose(1, 2).view(-1, 1, 3, (deg + 1) ** 2), incident_dirs).clamp_min(0)
     # local_incident_lights = torch.zeros_like(global_incident_lights)
     incident_visibility = visibility_precompute
     global_incident_lights = global_incident_lights * incident_visibility

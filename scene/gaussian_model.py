@@ -79,6 +79,7 @@ class GaussianModel:
         if self.use_pbr:
             self._base_color = torch.empty(0)
             self._roughness = torch.empty(0)
+            self._metalness = torch.empty(0)
             self._incidents_dc = torch.empty(0)
             self._incidents_rest = torch.empty(0)
             self._visibility_dc = torch.empty(0)
@@ -137,6 +138,7 @@ class GaussianModel:
                 self._incidents_rest,
                 self._visibility_dc,
                 self._visibility_rest,
+                self._metalness,
             ])
 
         return captured_list
@@ -164,7 +166,11 @@ class GaussianModel:
              self._incidents_dc,
              self._incidents_rest,
              self._visibility_dc,
-             self._visibility_rest) = model_args[15:]
+             self._visibility_rest) = model_args[15:21]
+            if len(model_args) > 21:
+                self._metalness = model_args[21]
+            else:
+                self._metalness = nn.Parameter(torch.zeros_like(self._xyz[..., :1]).requires_grad_(True))
 
         if is_training:
             self.training_setup(training_args)
@@ -227,6 +233,10 @@ class GaussianModel:
     @property
     def get_roughness(self):
         return self.roughness_activation(self._roughness)
+
+    @property
+    def get_metalness(self):
+        return torch.sigmoid(self._metalness)
 
     @property
     def get_brdf(self):
@@ -385,12 +395,17 @@ class GaussianModel:
                  self._incidents_dc,
                  self._incidents_rest,
                  self._visibility_dc,
-                 self._visibility_rest) = model_args[15:]
+                 self._visibility_rest) = model_args[15:21]
+                if len(model_args) > 21:
+                    self._metalness = model_args[21]
+                else:
+                    self._metalness = nn.Parameter(torch.zeros_like(self._xyz[..., :1]).requires_grad_(True))
             else:
                 self._base_color = nn.Parameter(torch.zeros_like(self._xyz).requires_grad_(True))
                 roughness = torch.zeros_like(self._xyz[..., :1])
                 # roughness = self.inverse_roughness_activation(torch.full((self._xyz.shape[0], 1), 0.9, dtype=torch.float, device="cuda"))
                 self._roughness = nn.Parameter(roughness.requires_grad_(True))
+                self._metalness = nn.Parameter(torch.zeros_like(self._xyz[..., :1]).requires_grad_(True))
                 incidents = torch.zeros((self._xyz.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
 
                 self._incidents_dc = nn.Parameter(
@@ -446,6 +461,7 @@ class GaussianModel:
 
             self._base_color = nn.Parameter(base_color.requires_grad_(True))
             self._roughness = nn.Parameter(roughness.requires_grad_(True))
+            self._metalness = nn.Parameter(torch.zeros((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda").requires_grad_(True))
 
             incidents = torch.zeros((self._xyz.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
             self._incidents_dc = nn.Parameter(incidents[:, :, 0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -478,9 +494,12 @@ class GaussianModel:
             if training_args.visibility_rest_lr < 0:
                 training_args.visibility_rest_lr = training_args.visibility_lr / 20.0
 
+            if self._metalness.numel() == 0:
+                self._metalness = nn.Parameter(torch.zeros_like(self._xyz[..., :1]).requires_grad_(True))
             l.extend([
                 {'params': [self._base_color], 'lr': training_args.base_color_lr, "name": "base_color"},
                 {'params': [self._roughness], 'lr': training_args.roughness_lr, "name": "roughness"},
+                {'params': [self._metalness], 'lr': getattr(training_args, "metalness_lr", 0.01), "name": "metalness"},
                 {'params': [self._incidents_dc], 'lr': training_args.light_lr, "name": "incidents_dc"},
                 {'params': [self._incidents_rest], 'lr': training_args.light_rest_lr, "name": "incidents_rest"},
                 {'params': [self._visibility_dc], 'lr': training_args.visibility_lr, "name": "visibility_dc"},
@@ -718,6 +737,8 @@ class GaussianModel:
         if self.use_pbr:
             self._base_color = optimizable_tensors["base_color"]
             self._roughness = optimizable_tensors["roughness"]
+            if "metalness" in optimizable_tensors:
+                self._metalness = optimizable_tensors["metalness"]
             self._incidents_dc = optimizable_tensors["incidents_dc"]
             self._incidents_rest = optimizable_tensors["incidents_rest"]
             self._visibility_dc = optimizable_tensors["visibility_dc"]
@@ -752,7 +773,7 @@ class GaussianModel:
     def densification_postfix(self, new_xyz, new_normal, new_shs_dc, new_shs_rest, new_opacities, new_scaling,
                               new_rotation, new_base_color=None, new_roughness=None,
                               new_incidents_dc=None, new_incidents_rest=None,
-                              new_visibility_dc=None, new_visibility_rest=None):
+                              new_visibility_dc=None, new_visibility_rest=None, new_metalness=None):
         d = {"xyz": new_xyz,
              "normal": new_normal,
              "rotation": new_rotation,
@@ -762,9 +783,12 @@ class GaussianModel:
              "f_rest": new_shs_rest}
 
         if self.use_pbr:
+            if new_metalness is None:
+                new_metalness = torch.zeros_like(new_xyz[..., :1])
             d.update({
                 "base_color": new_base_color,
                 "roughness": new_roughness,
+                "metalness": new_metalness,
                 "incidents_dc": new_incidents_dc,
                 "incidents_rest": new_incidents_rest,
                 "visibility_dc": new_visibility_dc,
@@ -790,6 +814,8 @@ class GaussianModel:
         if self.use_pbr:
             self._base_color = optimizable_tensors["base_color"]
             self._roughness = optimizable_tensors["roughness"]
+            if "metalness" in optimizable_tensors:
+                self._metalness = optimizable_tensors["metalness"]
             self._incidents_dc = optimizable_tensors["incidents_dc"]
             self._incidents_rest = optimizable_tensors["incidents_rest"]
             self._visibility_dc = optimizable_tensors["visibility_dc"]
@@ -828,6 +854,7 @@ class GaussianModel:
         if self.use_pbr:
             new_base_color = self._base_color[selected_pts_mask].repeat(N, 1)
             new_roughness = self._roughness[selected_pts_mask].repeat(N, 1)
+            new_metalness = self._metalness[selected_pts_mask].repeat(N, 1)
             new_incidents_dc = self._incidents_dc[selected_pts_mask].repeat(N, 1, 1)
             new_incidents_rest = self._incidents_rest[selected_pts_mask].repeat(N, 1, 1)
             new_visibility_dc = self._visibility_dc[selected_pts_mask].repeat(N, 1, 1)
@@ -839,6 +866,7 @@ class GaussianModel:
                 new_incidents_rest,
                 new_visibility_dc,
                 new_visibility_rest,
+                new_metalness,
             ])
 
         self.densification_postfix(*args)
@@ -871,6 +899,7 @@ class GaussianModel:
         if self.use_pbr:
             new_base_color = self._base_color[selected_pts_mask]
             new_roughness = self._roughness[selected_pts_mask]
+            new_metalness = self._metalness[selected_pts_mask]
             new_incidents_dc = self._incidents_dc[selected_pts_mask]
             new_incidents_rest = self._incidents_rest[selected_pts_mask]
             new_visibility_dc = self._visibility_dc[selected_pts_mask]
@@ -883,6 +912,7 @@ class GaussianModel:
                 new_incidents_rest,
                 new_visibility_dc,
                 new_visibility_rest,
+                new_metalness,
             ])
 
         self.densification_postfix(*args)

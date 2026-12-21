@@ -68,23 +68,25 @@ def training(dataset: ModelParams, opt: OptimizationParams, pipe: PipelineParams
             else:
                 print("Failed to load!")
 
-            direct_env_light.training_setup(opt)
-            pbr_kwargs["env_light"] = direct_env_light
-            if args.temperature is not None:
-                pbr_kwargs["object_temperature"] = args.temperature
-            if args.emissivity_mode != "external":
-                pbr_kwargs["emissivity_mode"] = args.emissivity_mode
-            elif args.emissivity is not None:
-                pbr_kwargs["emissivity"] = args.emissivity
-            if getattr(args, "material_prob_path", ""):
-                pbr_kwargs["metal_prob"] = torch.from_numpy(
-                    np.load(args.material_prob_path)).float().cuda()
-            pbr_kwargs["metallic"] = getattr(args, "metallic", 0.0)
-            pbr_kwargs["metallic_from_model"] = getattr(args, "metallic_from_model", False)
-            pbr_kwargs["eps_metal_min"] = args.eps_metal_min
-            pbr_kwargs["eps_metal_max"] = args.eps_metal_max
-            pbr_kwargs["eps_diel_min"] = args.eps_diel_min
-            pbr_kwargs["eps_diel_max"] = args.eps_diel_max
+        direct_env_light.training_setup(opt)
+        pbr_kwargs["env_light"] = direct_env_light
+        pbr_kwargs["thermal_scale"] = args.thermal_scale
+        pbr_kwargs["disable_local_light"] = getattr(opt, "disable_local_light", False)
+        if args.temperature is not None:
+            pbr_kwargs["object_temperature"] = args.temperature
+        if args.emissivity_mode != "external":
+            pbr_kwargs["emissivity_mode"] = args.emissivity_mode
+        elif args.emissivity is not None:
+            pbr_kwargs["emissivity"] = args.emissivity
+        if getattr(args, "material_prob_path", ""):
+            pbr_kwargs["metal_prob"] = torch.from_numpy(
+                np.load(args.material_prob_path)).float().cuda()
+        pbr_kwargs["metallic"] = getattr(args, "metallic", 0.0)
+        pbr_kwargs["metallic_from_model"] = getattr(args, "metallic_from_model", False)
+        pbr_kwargs["eps_metal_min"] = args.eps_metal_min
+        pbr_kwargs["eps_metal_max"] = args.eps_metal_max
+        pbr_kwargs["eps_diel_min"] = args.eps_diel_min
+        pbr_kwargs["eps_diel_max"] = args.eps_diel_max
 
     """ Prepare render function and bg"""
     render_fn = render_fn_dict[args.type]
@@ -413,6 +415,7 @@ if __name__ == "__main__":
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--emissivity", type=float, default=None)
     parser.add_argument("--emissivity_mode", choices=["external", "auto", "analytic", "lut"], default="external")
+    parser.add_argument("--thermal_scale", type=float, default=1e-11)
     args = parser.parse_args(sys.argv[1:])
     print(f"Current model path: {args.model_path}")
     print(f"Current rendering type:  {args.type}")
