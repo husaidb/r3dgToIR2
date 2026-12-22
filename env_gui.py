@@ -676,7 +676,7 @@ if __name__ == '__main__':
             checkpoint = args.checkpoint
         else:
             checkpoint = sorted(checkpoints, key=lambda x: int(x.split("chkpnt")[-1].split(".")[0]))[-1]
-        (model_params, first_iter) = torch.load(checkpoint)
+        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
         gaussians.create_from_ckpt(checkpoint, restore_optimizer=False)
 
         env_checkpoint = checkpoint.split("chkpnt")[0] + "env_light_chkpnt" + checkpoint.split("chkpnt")[-1]

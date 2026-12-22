@@ -401,6 +401,8 @@ def main():
     safe_state(args.quiet)
 
     dataset = model_group.extract(args)
+    if args.split in ("test", "both") and not getattr(dataset, "eval", False):
+        dataset.eval = True
     pipeline = pipe_group.extract(args)
 
     gaussians = GaussianModel(dataset.sh_degree, render_type=args.type)

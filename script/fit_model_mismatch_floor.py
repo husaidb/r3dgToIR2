@@ -76,7 +76,7 @@ def _srbrdf_g(theta: np.ndarray, b: float) -> np.ndarray:
 def _srbrdf_G_integral(b: float, n_steps: int = 1000) -> float:
     th = np.linspace(0.0, 0.5 * math.pi, n_steps)
     val = 2.0 * _srbrdf_g(th, b) * np.sin(th) * np.cos(th)
-    _trapz = getattr(np, "trapezoid", np.trapz)
+    _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     return float(_trapz(val, th))
 
 

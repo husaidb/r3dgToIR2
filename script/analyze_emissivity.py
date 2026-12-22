@@ -51,7 +51,7 @@ def _safe_torch_load_cpu(ckpt_path):
     try:
         return torch.load(ckpt_path, map_location="cpu", weights_only=False)
     except TypeError:
-        return torch.load(ckpt_path, map_location="cpu")
+        return torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
 
 def load_pbr_params_from_ckpt(ckpt_path, base_color_upper=0.95):
